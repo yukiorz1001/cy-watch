@@ -4,10 +4,19 @@ set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/yukiorz1001/cy-watch/main"
 DOMAIN="${CYW_DOMAIN:-watch.chenyuan1001.top}"
-PORT=8790
+# 8790 在 CY. 上已经被别的服务（网关）占着，换到 8797
+PORT="${CYW_PORT_NEW:-8797}"
 
 [ "$(id -u)" = 0 ] || { echo "要用 sudo 跑"; exit 1; }
 command -v python3 >/dev/null || { echo "没有 python3"; exit 1; }
+
+# 先停掉旧的 cy-watch，再看端口是不是空的
+systemctl stop cy-watch.service 2>/dev/null || true
+if ss -ltnH "sport = :$PORT" | grep -q .; then
+  echo "!! 端口 $PORT 已经被别的程序占着，什么都没改。截图给沉渊："
+  ss -ltnp "sport = :$PORT"
+  exit 1
+fi
 
 echo "== 1. 专用用户 cy-watch（不能登录，只在 adm 组里读日志）"
 id cy-watch >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin cy-watch
@@ -26,6 +35,12 @@ echo "== 3. token（只生成一次）"
 install -d -m 750 -g cy-watch /etc/cy-watch
 if [ ! -f /etc/cy-watch/env ]; then
   printf 'CYW_TOKEN=%s\nCYW_PORT=%s\nCYW_ALLOW=\n' "$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')" "$PORT" > /etc/cy-watch/env
+fi
+# 旧装过的把端口改过来，token 不动
+if grep -q '^CYW_PORT=' /etc/cy-watch/env; then
+  sed -i "s/^CYW_PORT=.*/CYW_PORT=$PORT/" /etc/cy-watch/env
+else
+  echo "CYW_PORT=$PORT" >> /etc/cy-watch/env
 fi
 chown root:cy-watch /etc/cy-watch/env
 chmod 640 /etc/cy-watch/env
@@ -92,6 +107,7 @@ WantedBy=timers.target
 EOF
 
 systemctl daemon-reload
+systemctl reset-failed cy-watch.service 2>/dev/null || true
 systemctl enable --now cy-watch.service cy-watch-scan.timer
 systemctl restart cy-watch.service
 systemctl start cy-watch-scan.service
@@ -114,14 +130,22 @@ fi
 
 echo
 echo "== 自检"
-sleep 2
+sleep 3
 systemctl is-active cy-watch.service cy-watch-scan.timer || true
+echo -n "端口 $PORT 上是谁："
+ss -ltnpH "sport = :$PORT" | grep -o 'users:.*' || echo "没人在听"
 TOKEN="$(grep '^CYW_TOKEN=' /etc/cy-watch/env | cut -d= -f2-)"
 echo -n "不带 token（应为 401）："
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:$PORT/mcp -d '{}'
 echo -n "带 token 列工具（应为 7）："
-curl -s -X POST http://127.0.0.1:$PORT/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["result"]["tools"]))'
+RESP="$(curl -s -X POST http://127.0.0.1:$PORT/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')"
+printf '%s' "$RESP" | python3 -c 'import sys,json
+raw=sys.stdin.read()
+try:
+    print(len(json.loads(raw)["result"]["tools"]))
+except Exception:
+    print("不对，原样回复：", raw[:300].replace(chr(10)," "))'
 echo -n "fail2ban sudo 放行："
 sudo -u cy-watch sudo -n "$F2B" status >/dev/null 2>&1 && echo ok || echo "不通"
 echo -n "首次扫描："
